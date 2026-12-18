@@ -1,0 +1,135 @@
+apiVersion: automation.cloudbees.io/v1alpha1
+kind: workflow
+name: nextjs-build-test
+
+# A performance workload modelled on the fork's GitHub CI (.github/workflows/build_and_test.yml).
+# Every GitHub test job there calls build_reusable.yml, which installs and builds the monorepo on
+# its own runner and then runs its tests. The two jobs below have the same shape and run in
+# parallel on medium Firecracker VMs (4 cores, 16 GB):
+#
+#   build-unit  install, build, typecheck, unit tests   (build-next + types + test-unit)
+#   build-e2e   install, build, one production e2e slice  (one group of test-prod)
+#
+# Left out on purpose:
+#   - the Rust build of next-swc (build-native). On GitHub it runs on 16-core runners and takes
+#     tens of minutes. The jobs use the prebuilt @next/swc binary from npm for the checkout's
+#     version instead.
+#   - the Turborepo remote cache. Every run does a full local build.
+#   - Windows, deploy, Firefox/Safari and flake-detection jobs.
+#
+# The step timings to compare: "install", "build" and the test steps.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - ci-test
+
+env:
+  PNPM_VERSION: 12.23.0
+  CI: 'true'
+  NEXT_TELEMETRY_DISABLED: '1'
+  TURBO_TELEMETRY_DISABLED: '1'
+  # In CI the next-swc postinstall is opt-in. Turn it on so pnpm install fetches the
+  # prebuilt binary instead of the job building it from Rust.
+  NEXT_SKIP_NATIVE_POSTINSTALL: '0'
+  NEXT_TEST_PREFER_OFFLINE: '1'
+  NODE_OPTIONS: --max-old-space-size=8192
+
+jobs:
+  build-unit:
+    runs-on: [spike-dev, firecracker-vm, medium]
+    timeout-minutes: 90
+    steps:
+      - name: checkout
+        uses: cloudbees-io/checkout@v2
+        with:
+          fetch-depth: 25
+
+      - name: setup pnpm
+        uses: docker://node:22-bookworm
+        run: |
+          set -eu
+          # Install pnpm into the workspace so later steps, each its own container, find it.
+          npm install --global --prefix "$PWD/.tools" "pnpm@${PNPM_VERSION}"
+          node --version
+          .tools/bin/pnpm --version
+
+      - name: install
+        uses: docker://node:22-bookworm
+        run: |
+          set -eu
+          export PATH="$PWD/.tools/bin:$PATH"
+          # A Firecracker VM's dependency cache covers npm_config_cache but not pnpm's store,
+          # so put the store inside it. Repeat runs on the same host start warm.
+          if [ -n "${npm_config_cache:-}" ]; then
+            export npm_config_store_dir="${npm_config_cache}/pnpm-store"
+          fi
+          pnpm install --frozen-lockfile
+
+      - name: build
+        uses: docker://node:22-bookworm
+        run: |
+          set -eu
+          export PATH="$PWD/.tools/bin:$PATH"
+          pnpm build
+
+      - name: typecheck
+        uses: docker://node:22-bookworm
+        run: |
+          set -eu
+          export PATH="$PWD/.tools/bin:$PATH"
+          pnpm lint-typescript
+
+      - name: unit tests
+        uses: docker://node:22-bookworm
+        run: |
+          set -eu
+          export PATH="$PWD/.tools/bin:$PATH"
+          node run-tests.js --type unit --concurrency 4
+
+  build-e2e:
+    runs-on: [spike-dev, firecracker-vm, medium]
+    timeout-minutes: 90
+    steps:
+      - name: checkout
+        uses: cloudbees-io/checkout@v2
+        with:
+          fetch-depth: 25
+
+      - name: setup pnpm
+        uses: docker://node:22-bookworm
+        run: |
+          set -eu
+          npm install --global --prefix "$PWD/.tools" "pnpm@${PNPM_VERSION}"
+
+      - name: install
+        uses: docker://node:22-bookworm
+        run: |
+          set -eu
+          export PATH="$PWD/.tools/bin:$PATH"
+          if [ -n "${npm_config_cache:-}" ]; then
+            export npm_config_store_dir="${npm_config_cache}/pnpm-store"
+          fi
+          pnpm install --frozen-lockfile
+
+      - name: build
+        uses: docker://node:22-bookworm
+        run: |
+          set -eu
+          export PATH="$PWD/.tools/bin:$PATH"
+          pnpm build
+
+      - name: production e2e slice
+        uses: docker://mcr.microsoft.com/playwright:v1.61.0-noble  # matches the repo's playwright 1.61.0
+        run: |
+          set -eu
+          export PATH="$PWD/.tools/bin:$PATH"
+          if [ -n "${npm_config_cache:-}" ]; then
+            export npm_config_store_dir="${npm_config_cache}/pnpm-store"
+          fi
+          git config --global user.name "cloudbees-ci"
+          git config --global user.email "ci@example.invalid"
+          # Group 1 of 32 of the production tests, split round-robin since there is no timings
+          # file. The same group selects the same tests on every run of a commit.
+          node run-tests.js --type production --group 1/32 --concurrency 2
